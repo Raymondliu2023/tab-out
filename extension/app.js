@@ -26,6 +26,243 @@
 // All open tabs — populated by fetchOpenTabs()
 let openTabs = [];
 
+// Chrome tab groups — populated by fetchChromeTabGroups()
+let chromeTabGroups = {};
+
+// Which group cards are collapsed — keyed by stableId
+let collapsedGroups = new Set();
+
+async function loadCollapsedState() {
+  try {
+    const { collapsedGroupIds = [] } = await chrome.storage.local.get('collapsedGroupIds');
+    collapsedGroups = new Set(collapsedGroupIds);
+  } catch { collapsedGroups = new Set(); }
+}
+
+async function saveCollapsedState() {
+  try {
+    await chrome.storage.local.set({ collapsedGroupIds: [...collapsedGroups] });
+  } catch {}
+}
+
+// Which group cards are pinned to the top — keyed by stableId
+let pinnedGroups = new Set();
+
+// Drag-and-drop: track which containers are already wired up
+const initializedDragContainers = new WeakSet();
+
+async function saveColumnOrder(container, itemSelector, idAttr) {
+  const ids = [...container.querySelectorAll(itemSelector)]
+    .map(el => el.dataset[idAttr])
+    .filter(Boolean);
+  const { columnOrders = {} } = await chrome.storage.local.get('columnOrders');
+  columnOrders[container.id] = ids;
+  await chrome.storage.local.set({ columnOrders });
+}
+
+async function applyColumnOrder(container, itemSelector, idAttr) {
+  const { columnOrders = {} } = await chrome.storage.local.get('columnOrders');
+  const saved = columnOrders[container.id];
+  if (!saved || saved.length === 0) return;
+  const items = [...container.querySelectorAll(itemSelector)];
+  const byId  = Object.fromEntries(items.map(el => [el.dataset[idAttr], el]));
+  const ordered  = saved.filter(id => byId[id]).map(id => byId[id]);
+  const newItems = items.filter(el => !saved.includes(el.dataset[idAttr]));
+  [...ordered, ...newItems].forEach(el => container.appendChild(el));
+}
+
+function initDragDrop(container, itemSelector, idAttr) {
+  if (initializedDragContainers.has(container)) return;
+  initializedDragContainers.add(container);
+
+  let dragEl = null;
+
+  // Only start drag when pointer goes down on the grip handle
+  container.addEventListener('mousedown', e => {
+    const handle = e.target.closest('.drag-handle');
+    if (!handle) return;
+    const item = handle.closest(itemSelector);
+    if (!item) return;
+    if (item.classList.contains('pinned')) return;
+    item.setAttribute('draggable', 'true');
+    const clear = () => { item.removeAttribute('draggable'); document.removeEventListener('mouseup', clear); };
+    document.addEventListener('mouseup', clear);
+  });
+
+  container.addEventListener('dragstart', e => {
+    dragEl = e.target.closest(itemSelector);
+    if (!dragEl) return;
+    e.dataTransfer.effectAllowed = 'move';
+    setTimeout(() => dragEl?.classList.add('dragging'), 0);
+  });
+
+  container.addEventListener('dragover', e => {
+    e.preventDefault();
+    const target = e.target.closest(itemSelector);
+    if (!target || target === dragEl) return;
+    container.querySelectorAll('.drag-over-above, .drag-over-below')
+      .forEach(el => el.classList.remove('drag-over-above', 'drag-over-below'));
+    const { top, height } = target.getBoundingClientRect();
+    target.classList.add(e.clientY < top + height / 2 ? 'drag-over-above' : 'drag-over-below');
+    e.dataTransfer.dropEffect = 'move';
+  });
+
+  container.addEventListener('dragleave', e => {
+    if (!container.contains(e.relatedTarget)) {
+      container.querySelectorAll('.drag-over-above, .drag-over-below')
+        .forEach(el => el.classList.remove('drag-over-above', 'drag-over-below'));
+    }
+  });
+
+  container.addEventListener('drop', e => {
+    e.preventDefault();
+    const target = e.target.closest(itemSelector);
+    if (!target || !dragEl || target === dragEl) return;
+    const above = target.classList.contains('drag-over-above');
+    target.classList.remove('drag-over-above', 'drag-over-below');
+    container.insertBefore(dragEl, above ? target : target.nextSibling);
+    saveColumnOrder(container, itemSelector, idAttr);
+  });
+
+  container.addEventListener('dragend', () => {
+    dragEl?.classList.remove('dragging');
+    dragEl?.removeAttribute('draggable');
+    container.querySelectorAll('.drag-over-above, .drag-over-below')
+      .forEach(el => el.classList.remove('drag-over-above', 'drag-over-below'));
+    dragEl = null;
+  });
+}
+
+async function loadPinnedState() {
+  try {
+    const { pinnedGroupIds = [] } = await chrome.storage.local.get('pinnedGroupIds');
+    pinnedGroups = new Set(pinnedGroupIds);
+  } catch { pinnedGroups = new Set(); }
+}
+
+async function savePinnedState() {
+  try {
+    await chrome.storage.local.set({ pinnedGroupIds: [...pinnedGroups] });
+  } catch {}
+}
+
+/* ----------------------------------------------------------------
+   FOCUS BAR — quick links
+   ---------------------------------------------------------------- */
+
+let quickLinks = [];
+
+async function loadFocusData() {
+  try {
+    const data = await chrome.storage.local.get('quickLinks');
+    quickLinks = data.quickLinks || [];
+  } catch { quickLinks = []; }
+}
+
+async function saveFocusData() {
+  try {
+    await chrome.storage.local.set({ quickLinks });
+  } catch {}
+}
+
+function renderFocusBar() {
+  const linksEl = document.getElementById('focusLinks');
+  if (!linksEl) return;
+
+  const chips = quickLinks.map((link, i) => `
+    <a class="focus-link-chip" href="${escapeHtml(link.url)}" target="_top" title="${escapeHtml(link.url)}">
+      <img class="focus-link-favicon" src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(link.url)}&sz=16" alt="" onerror="this.style.display='none'">
+      <span>${escapeHtml(link.label || link.url)}</span>
+      <button class="focus-link-remove" data-action="remove-quick-link" data-index="${i}" title="Remove">×</button>
+    </a>
+  `).join('');
+
+  linksEl.innerHTML = chips + `<button class="focus-add-link" data-action="add-quick-link" title="Add quick link">+ Add</button>`;
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+/* ----------------------------------------------------------------
+   PAGE DESCRIPTION TOOLTIP
+   Lazily fetches meta description via content script on chip hover.
+   Results are cached for the session so we only inject once per tab.
+   ---------------------------------------------------------------- */
+
+const descCache = new Map(); // url → description string (or '' if none)
+let tooltipEl = null;
+
+function getTooltip() {
+  if (!tooltipEl) {
+    tooltipEl = document.createElement('div');
+    tooltipEl.className = 'chip-tooltip';
+    document.body.appendChild(tooltipEl);
+  }
+  return tooltipEl;
+}
+
+async function fetchDescription(url) {
+  if (descCache.has(url)) return descCache.get(url);
+
+  // Find matching tab ID from already-fetched openTabs
+  const tab = openTabs.find(t => t.url === url);
+  if (!tab || !tab.id) { descCache.set(url, ''); return ''; }
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const desc = document.querySelector('meta[name="description"]')?.content
+          || document.querySelector('meta[property="og:description"]')?.content
+          || '';
+        return desc.trim();
+      },
+    });
+    const desc = results?.[0]?.result || '';
+    descCache.set(url, desc);
+    return desc;
+  } catch {
+    // Tab might be restricted (chrome://, file://, etc.)
+    descCache.set(url, '');
+    return '';
+  }
+}
+
+function showTooltip(text, anchorEl) {
+  const tip = getTooltip();
+  tip.textContent = text;
+  tip.classList.add('visible');
+
+  const rect = anchorEl.getBoundingClientRect();
+  const tipWidth = 260;
+  let left = rect.left + window.scrollX;
+  // Don't overflow right edge
+  if (left + tipWidth > window.innerWidth - 8) left = window.innerWidth - tipWidth - 8;
+  tip.style.left = left + 'px';
+  tip.style.top  = (rect.bottom + window.scrollY + 6) + 'px';
+}
+
+function hideTooltip() {
+  tooltipEl?.classList.remove('visible');
+}
+
+// Wire up hover listeners on the document (delegation)
+document.addEventListener('mouseover', async (e) => {
+  const chip = e.target.closest('.page-chip[data-action="focus-tab"]');
+  if (!chip) return;
+  const url = chip.dataset.tabUrl;
+  if (!url) return;
+
+  const desc = await fetchDescription(url);
+  if (desc && chip.matches(':hover')) showTooltip(desc, chip);
+});
+
+document.addEventListener('mouseout', (e) => {
+  if (e.target.closest('.page-chip')) hideTooltip();
+});
+
+
 /**
  * fetchOpenTabs()
  *
@@ -45,12 +282,30 @@ async function fetchOpenTabs() {
       title:    t.title,
       windowId: t.windowId,
       active:   t.active,
+      groupId:  t.groupId,
       // Flag Tab Out's own pages so we can detect duplicate new tabs
       isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
     }));
   } catch {
     // chrome.tabs API unavailable (shouldn't happen in an extension page)
     openTabs = [];
+  }
+}
+
+/**
+ * fetchChromeTabGroups()
+ *
+ * Reads all Chrome tab groups and stores them by groupId.
+ */
+async function fetchChromeTabGroups() {
+  try {
+    const groups = await chrome.tabGroups.query({});
+    chromeTabGroups = {};
+    for (const g of groups) {
+      chromeTabGroups[g.id] = { id: g.id, title: g.title || 'Unnamed Group', color: g.color };
+    }
+  } catch {
+    chromeTabGroups = {};
   }
 }
 
@@ -430,6 +685,21 @@ function animateCardOut(card) {
   }, 300);
 }
 
+function collapseEmptyCards(hintCard) {
+  // Check the hinted card first for speed, then sweep all cards
+  const candidates = hintCard
+    ? [hintCard, ...document.querySelectorAll('.mission-card')]
+    : document.querySelectorAll('.mission-card');
+
+  const seen = new Set();
+  for (const c of candidates) {
+    if (!c || seen.has(c)) continue;
+    seen.add(c);
+    const hasChips = c.querySelectorAll('.page-chip[data-action="focus-tab"]').length > 0;
+    if (!hasChips && !c.classList.contains('closing')) animateCardOut(c);
+  }
+}
+
 /**
  * showToast(message)
  *
@@ -467,7 +737,7 @@ function checkAndShowEmptyState() {
   `;
 
   const countEl = document.getElementById('openTabsSectionCount');
-  if (countEl) countEl.textContent = '0 domains';
+  if (countEl) countEl.textContent = '0 groups';
 }
 
 /**
@@ -517,6 +787,19 @@ function getDateDisplay() {
 /* ----------------------------------------------------------------
    DOMAIN & TITLE CLEANUP HELPERS
    ---------------------------------------------------------------- */
+
+// Chrome tab group color → CSS hex
+const CHROME_GROUP_COLOR_MAP = {
+  grey:   '#9e9e9e',
+  blue:   '#4a90d9',
+  red:    '#e05b5b',
+  yellow: '#f4b942',
+  green:  '#5a8a5a',
+  pink:   '#e07ab0',
+  purple: '#8a5ab0',
+  cyan:   '#5ab0c8',
+  orange: '#e07a4a',
+};
 
 // Map of known hostnames → friendly display names.
 const FRIENDLY_DOMAINS = {
@@ -700,6 +983,9 @@ const ICONS = {
   close:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>`,
   archive: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m6 4.125l2.25 2.25m0 0l2.25 2.25M12 13.875l2.25-2.25M12 13.875l-2.25 2.25M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z" /></svg>`,
   focus:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 19.5 15-15m0 0H8.25m11.25 0v11.25" /></svg>`,
+  chevron: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" /></svg>`,
+  grip:    `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="19" r="2"/><circle cx="15" cy="19" r="2"/></svg>`,
+  pin:     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6A3.75 3.75 0 1 1 8.25 6a3.75 3.75 0 0 1 7.5 0ZM12 9.75v9m-4.5 2.25h9" /></svg>`,
 };
 
 
@@ -801,10 +1087,12 @@ function buildOverflowChips(hiddenTabs, urlCounts = {}) {
  * group = { domain: string, tabs: [{ url, title, id, windowId, active }] }
  */
 function renderDomainCard(group) {
-  const tabs      = group.tabs || [];
-  const tabCount  = tabs.length;
-  const isLanding = group.domain === '__landing-pages__';
-  const stableId  = 'domain-' + group.domain.replace(/[^a-z0-9]/g, '-');
+  const tabs          = group.tabs || [];
+  const tabCount      = tabs.length;
+  const isLanding     = group.domain === '__landing-pages__';
+  const isChromeGroup = group.isChromeGroup || false;
+  const stableId      = 'domain-' + group.domain.replace(/[^a-z0-9]/g, '-');
+  const chromeColor   = isChromeGroup && group.color ? (CHROME_GROUP_COLOR_MAP[group.color] || '#9e9e9e') : null;
 
   // Count duplicates (exact URL match)
   const urlCounts = {};
@@ -849,10 +1137,17 @@ function renderDomainCard(group) {
     let domain = '';
     try { domain = new URL(tab.url).hostname; } catch {}
     const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
+    const hasGroups = Object.keys(chromeTabGroups).length > 0;
+    const moveBtn = hasGroups
+      ? `<button class="chip-action chip-move" data-action="move-to-group" data-tab-url="${safeUrl}" title="Move to group">
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7.5 7.5 3m0 0L12 7.5M7.5 3v13.5m13.5 0L16.5 21m0 0L12 16.5m4.5 4.5V7.5" /></svg>
+        </button>`
+      : '';
     return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
       ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
       <span class="chip-text">${label}</span>${dupeTag}
       <div class="chip-actions">
+        ${moveBtn}
         <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
         </button>
@@ -877,14 +1172,27 @@ function renderDomainCard(group) {
       </button>`;
   }
 
+  const barClass    = hasDupes ? 'has-amber-bar' : (isChromeGroup ? 'has-chrome-bar' : 'has-neutral-bar');
+  const cardStyle   = chromeColor ? ` style="--chrome-group-color:${chromeColor}"` : '';
+  const groupDot    = chromeColor ? `<span class="chrome-group-dot" style="background:${chromeColor}"></span>` : '';
+  const isCollapsed = collapsedGroups.has(stableId);
+  const isPinned    = pinnedGroups.has(stableId);
+  let groupName;
+  if (isLanding)          groupName = 'Homepages';
+  else if (isChromeGroup) groupName = group.label;
+  else                    groupName = group.label || friendlyDomain(group.domain);
+
   return `
-    <div class="mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}" data-domain-id="${stableId}">
+    <div class="mission-card domain-card ${barClass}${isCollapsed ? ' collapsed' : ''}${isPinned ? ' pinned' : ''}" data-domain-id="${stableId}"${cardStyle}>
       <div class="status-bar"></div>
       <div class="mission-content">
         <div class="mission-top">
-          <span class="mission-name">${isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain))}</span>
+          <span class="drag-handle" title="Drag to reorder">${ICONS.grip}</span>
+          <span class="mission-name">${groupDot}${groupName}</span>
           ${tabBadge}
           ${dupeBadge}
+          <button class="pin-toggle${isPinned ? ' pinned' : ''}" data-action="pin-group" data-domain-id="${stableId}" title="${isPinned ? 'Unpin' : 'Pin to top'}">${ICONS.pin}</button>
+          <button class="collapse-toggle" data-action="toggle-group" data-domain-id="${stableId}" title="${isCollapsed ? 'Expand' : 'Collapse'}">${ICONS.chevron}</button>
         </div>
         <div class="mission-pages">${pageChips}</div>
         <div class="actions">${actionsHtml}</div>
@@ -934,6 +1242,8 @@ async function renderDeferredColumn() {
     if (active.length > 0) {
       countEl.textContent = `${active.length} item${active.length !== 1 ? 's' : ''}`;
       list.innerHTML = active.map(item => renderDeferredItem(item)).join('');
+      await applyColumnOrder(list, '.deferred-item', 'deferredId');
+      initDragDrop(list, '.deferred-item', 'deferredId');
       list.style.display = 'block';
       empty.style.display = 'none';
     } else {
@@ -971,6 +1281,7 @@ function renderDeferredItem(item) {
 
   return `
     <div class="deferred-item" data-deferred-id="${item.id}">
+      <span class="drag-handle" title="Drag to reorder">${ICONS.grip}</span>
       <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${item.id}">
       <div class="deferred-info">
         <a href="${item.url}" target="_blank" rel="noopener" class="deferred-title" title="${(item.title || '').replace(/"/g, '&quot;')}">
@@ -1026,8 +1337,12 @@ async function renderStaticDashboard() {
   if (greetingEl) greetingEl.textContent = getGreeting();
   if (dateEl)     dateEl.textContent     = getDateDisplay();
 
-  // --- Fetch tabs ---
-  await fetchOpenTabs();
+  // --- Load focus bar data and render it ---
+  await loadFocusData();
+  renderFocusBar();
+
+  // --- Fetch tabs, Chrome tab groups, and collapsed state in parallel ---
+  await Promise.all([fetchOpenTabs(), fetchChromeTabGroups(), loadCollapsedState(), loadPinnedState()]);
   const realTabs = getRealTabs();
 
   // --- Group tabs by domain ---
@@ -1094,6 +1409,15 @@ async function renderStaticDashboard() {
         continue;
       }
 
+      // Use Chrome tab group if the tab belongs to one
+      if (tab.groupId && tab.groupId !== -1 && chromeTabGroups[tab.groupId]) {
+        const cg  = chromeTabGroups[tab.groupId];
+        const key = '__chrome-group__' + cg.id;
+        if (!groupMap[key]) groupMap[key] = { domain: key, label: cg.title, color: cg.color, tabs: [], isChromeGroup: true };
+        groupMap[key].tabs.push(tab);
+        continue;
+      }
+
       // Check custom group rules first (e.g. merge subdomains, split by path)
       const customRule = matchCustomGroup(tab.url);
       if (customRule) {
@@ -1135,6 +1459,10 @@ async function renderStaticDashboard() {
     const bIsLanding = b.domain === '__landing-pages__';
     if (aIsLanding !== bIsLanding) return aIsLanding ? -1 : 1;
 
+    const aIsChromeGroup = a.isChromeGroup || false;
+    const bIsChromeGroup = b.isChromeGroup || false;
+    if (aIsChromeGroup !== bIsChromeGroup) return aIsChromeGroup ? -1 : 1;
+
     const aIsPriority = isLandingDomain(a.domain);
     const bIsPriority = isLandingDomain(b.domain);
     if (aIsPriority !== bIsPriority) return aIsPriority ? -1 : 1;
@@ -1142,16 +1470,44 @@ async function renderStaticDashboard() {
     return b.tabs.length - a.tabs.length;
   });
 
-  // --- Render domain cards ---
+  // --- Split groups: Chrome groups (left) vs domain groups (middle) ---
+  // Within each column, pinned groups float to the top
+  const pinSort = (a, b) => {
+    const aPin = pinnedGroups.has('domain-' + a.domain.replace(/[^a-z0-9]/g, '-'));
+    const bPin = pinnedGroups.has('domain-' + b.domain.replace(/[^a-z0-9]/g, '-'));
+    return aPin === bPin ? 0 : aPin ? -1 : 1;
+  };
+  const chromeOnlyGroups = domainGroups.filter(g => g.isChromeGroup).sort(pinSort);
+  const domainOnlyGroups = domainGroups.filter(g => !g.isChromeGroup).sort(pinSort);
+
+  // --- LEFT COLUMN: Chrome tab groups ---
+  const chromeGroupsSection      = document.getElementById('chromeGroupsSection');
+  const chromeGroupsMissionsEl   = document.getElementById('chromeGroupsMissions');
+  const chromeGroupsSectionCount = document.getElementById('chromeGroupsSectionCount');
+
+  if (chromeOnlyGroups.length > 0 && chromeGroupsSection) {
+    chromeGroupsSectionCount.textContent = `${chromeOnlyGroups.length} group${chromeOnlyGroups.length !== 1 ? 's' : ''}`;
+    chromeGroupsMissionsEl.innerHTML = chromeOnlyGroups.map(g => renderDomainCard(g)).join('');
+    await applyColumnOrder(chromeGroupsMissionsEl, '.mission-card', 'domainId');
+    initDragDrop(chromeGroupsMissionsEl, '.mission-card', 'domainId');
+    chromeGroupsSection.style.display = 'block';
+  } else if (chromeGroupsSection) {
+    chromeGroupsSection.style.display = 'none';
+  }
+
+  // --- MIDDLE COLUMN: Domain groups ---
   const openTabsSection      = document.getElementById('openTabsSection');
   const openTabsMissionsEl   = document.getElementById('openTabsMissions');
   const openTabsSectionCount = document.getElementById('openTabsSectionCount');
-  const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
 
-  if (domainGroups.length > 0 && openTabsSection) {
-    if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-    openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
-    openTabsMissionsEl.innerHTML = domainGroups.map(g => renderDomainCard(g)).join('');
+  if (domainOnlyGroups.length > 0 && openTabsSection) {
+    const domainCount = domainOnlyGroups.filter(g => g.domain !== '__landing-pages__').length;
+    const hasLanding  = domainOnlyGroups.some(g => g.domain === '__landing-pages__');
+    const countLabel  = domainCount + (hasLanding ? ` domain${domainCount !== 1 ? 's' : ''} + homepages` : ` domain${domainCount !== 1 ? 's' : ''}`);
+    openTabsSectionCount.innerHTML = `${countLabel} &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
+    openTabsMissionsEl.innerHTML = domainOnlyGroups.map(g => renderDomainCard(g)).join('');
+    await applyColumnOrder(openTabsMissionsEl, '.mission-card', 'domainId');
+    initDragDrop(openTabsMissionsEl, '.mission-card', 'domainId');
     openTabsSection.style.display = 'block';
   } else if (openTabsSection) {
     openTabsSection.style.display = 'none';
@@ -1188,6 +1544,75 @@ document.addEventListener('click', async (e) => {
 
   const action = actionEl.dataset.action;
 
+  // ---- Focus bar: remove a quick link ----
+  if (action === 'remove-quick-link') {
+    e.preventDefault();
+    const idx = parseInt(actionEl.dataset.index, 10);
+    quickLinks.splice(idx, 1);
+    await saveFocusData();
+    renderFocusBar();
+    return;
+  }
+
+  // ---- Focus bar: add a quick link ----
+  if (action === 'add-quick-link') {
+    const url = prompt('Enter URL (e.g. https://github.com):');
+    if (!url || !url.trim()) return;
+    const label = prompt('Short label (leave blank to use domain):', '');
+    const finalUrl = url.trim().startsWith('http') ? url.trim() : 'https://' + url.trim();
+    let finalLabel = label ? label.trim() : '';
+    if (!finalLabel) {
+      try { finalLabel = new URL(finalUrl).hostname.replace(/^www\./, ''); } catch { finalLabel = finalUrl; }
+    }
+    quickLinks.push({ url: finalUrl, label: finalLabel });
+    await saveFocusData();
+    renderFocusBar();
+    return;
+  }
+
+  // ---- Pin / unpin a group card to the top ----
+  if (action === 'pin-group') {
+    e.stopPropagation();
+    const domainId = actionEl.dataset.domainId;
+    const cardEl   = document.querySelector(`.mission-card[data-domain-id="${domainId}"]`);
+    if (!cardEl) return;
+
+    const nowPinned = !pinnedGroups.has(domainId);
+    if (nowPinned) pinnedGroups.add(domainId);
+    else           pinnedGroups.delete(domainId);
+    await savePinnedState();
+
+    // Update visual state
+    cardEl.classList.toggle('pinned', nowPinned);
+    actionEl.classList.toggle('pinned', nowPinned);
+    actionEl.title = nowPinned ? 'Unpin' : 'Pin to top';
+
+    // Re-sort cards in this column: pinned first, rest after (stable)
+    const missionsEl = cardEl.closest('.missions');
+    if (missionsEl) {
+      const cards = [...missionsEl.querySelectorAll('.mission-card')];
+      cards.sort((a, b) => (a.classList.contains('pinned') ? 0 : 1) - (b.classList.contains('pinned') ? 0 : 1));
+      cards.forEach(c => missionsEl.appendChild(c));
+    }
+    return;
+  }
+
+  // ---- Collapse / expand a group card ----
+  if (action === 'toggle-group') {
+    e.stopPropagation();
+    const domainId = actionEl.dataset.domainId;
+    const cardEl   = document.querySelector(`.mission-card[data-domain-id="${domainId}"]`);
+    if (!cardEl) return;
+
+    const nowCollapsed = cardEl.classList.toggle('collapsed');
+    actionEl.title = nowCollapsed ? 'Expand' : 'Collapse';
+
+    if (nowCollapsed) collapsedGroups.add(domainId);
+    else              collapsedGroups.delete(domainId);
+    await saveCollapsedState();
+    return;
+  }
+
   // ---- Close duplicate Tab Out tabs ----
   if (action === 'close-tabout-dupes') {
     await closeTabOutDupes();
@@ -1203,6 +1628,43 @@ document.addEventListener('click', async (e) => {
   }
 
   const card = actionEl.closest('.mission-card');
+
+  // ---- Move a tab into a Chrome tab group ----
+  if (action === 'move-to-group') {
+    e.stopPropagation();
+    const tabUrl = actionEl.dataset.tabUrl;
+    if (!tabUrl) return;
+
+    // Close any existing group picker
+    document.querySelectorAll('.group-picker').forEach(p => p.remove());
+
+    const groups = Object.values(chromeTabGroups);
+    if (groups.length === 0) return;
+
+    // Build picker dropdown
+    const picker = document.createElement('div');
+    picker.className = 'group-picker';
+    picker.innerHTML = groups.map(g => {
+      const color = CHROME_GROUP_COLOR_MAP[g.color] || '#9e9e9e';
+      return `<button class="group-picker-item" data-group-id="${g.id}" data-tab-url="${escapeHtml(tabUrl)}">
+        <span class="group-picker-dot" style="background:${color}"></span>
+        <span>${escapeHtml(g.title)}</span>
+      </button>`;
+    }).join('');
+
+    // Position below the button
+    const btnRect = actionEl.getBoundingClientRect();
+    picker.style.top  = (btnRect.bottom + window.scrollY + 4) + 'px';
+    picker.style.left = (btnRect.left + window.scrollX) + 'px';
+    document.body.appendChild(picker);
+
+    // Close picker on outside click
+    const closePicker = (ev) => {
+      if (!picker.contains(ev.target)) { picker.remove(); document.removeEventListener('click', closePicker, true); }
+    };
+    setTimeout(() => document.addEventListener('click', closePicker, true), 0);
+    return;
+  }
 
   // ---- Expand overflow chips ("+N more") ----
   if (action === 'expand-chips') {
@@ -1245,14 +1707,7 @@ document.addEventListener('click', async (e) => {
       chip.style.transform  = 'scale(0.8)';
       setTimeout(() => {
         chip.remove();
-        // If the card now has no tabs, remove it too
-        const parentCard = document.querySelector('.mission-card:has(.mission-pages:empty)');
-        if (parentCard) animateCardOut(parentCard);
-        document.querySelectorAll('.mission-card').forEach(c => {
-          if (c.querySelectorAll('.page-chip[data-action="focus-tab"]').length === 0) {
-            animateCardOut(c);
-          }
-        });
+        collapseEmptyCards(card);
       }, 200);
     }
 
@@ -1286,13 +1741,17 @@ document.addEventListener('click', async (e) => {
     if (match) await chrome.tabs.remove(match.id);
     await fetchOpenTabs();
 
-    // Animate chip out
+    // Animate chip out, then remove card if empty
     const chip = actionEl.closest('.page-chip');
     if (chip) {
+      const parentCard = chip.closest('.mission-card');
       chip.style.transition = 'opacity 0.2s, transform 0.2s';
       chip.style.opacity    = '0';
       chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => chip.remove(), 200);
+      setTimeout(() => {
+        chip.remove();
+        collapseEmptyCards(parentCard);
+      }, 200);
     }
 
     showToast('Saved for later');
@@ -1473,6 +1932,39 @@ document.addEventListener('input', async (e) => {
   } catch (err) {
     console.warn('[tab-out] Archive search failed:', err);
   }
+});
+
+
+
+// ---- Group picker: handle item selection ----
+document.addEventListener('click', async (e) => {
+  const item = e.target.closest('.group-picker-item');
+  if (!item) return;
+
+  const groupId = parseInt(item.dataset.groupId, 10);
+  const tabUrl  = item.dataset.tabUrl;
+  item.closest('.group-picker')?.remove();
+
+  if (!tabUrl || !groupId) return;
+
+  // Find the tab in Chrome and move it into the group
+  const allTabs = await chrome.tabs.query({});
+  const match   = allTabs.find(t => t.url === tabUrl);
+  if (!match) return;
+
+  await chrome.tabs.group({ tabIds: [match.id], groupId });
+
+  // Animate chip out and clean up empty card
+  const chip = document.querySelector(`.page-chip[data-tab-url="${CSS.escape(tabUrl)}"]`);
+  if (chip) {
+    const parentCard = chip.closest('.mission-card');
+    chip.style.transition = 'opacity 0.2s, transform 0.2s';
+    chip.style.opacity    = '0';
+    chip.style.transform  = 'scale(0.8)';
+    setTimeout(() => { chip.remove(); collapseEmptyCards(parentCard); }, 200);
+  }
+
+  showToast('Moved to group');
 });
 
 

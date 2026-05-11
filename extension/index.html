@@ -29,6 +29,16 @@
   </header>
 
   <!-- ================================================================
+       FOCUS BAR — today's top 3 focus items + quick links
+       ================================================================ -->
+  <div class="focus-bar" id="focusBar">
+    <div class="focus-bar-label">Quick links</div>
+    <div class="focus-links" id="focusLinks">
+      <!-- rendered by renderFocusBar() -->
+    </div>
+  </div>
+
+  <!-- ================================================================
        TAB OUT DUPES BANNER — appears when you have extra Tab Out tabs open
        Hidden by default; app.js shows it when dupeTabOutCount > 1
        ================================================================ -->
@@ -47,17 +57,27 @@
   </div>
 
   <!-- ================================================================
-       MAIN CONTENT AREA — two-column layout
-       Left: open tabs (domain/mission cards)
-       Right: saved for later checklist
-       The right column only renders when it has items (JS controls this)
+       MAIN CONTENT AREA — three-column layout
+       Left:   Chrome tab groups
+       Middle: Domain groups (ungrouped tabs)
+       Right:  Saved for later checklist
        ================================================================ -->
   <div class="dashboard-columns" id="dashboardColumns">
 
-    <!-- LEFT COLUMN: Open tabs -->
+    <!-- LEFT COLUMN: Chrome tab groups -->
+    <div class="active-section" id="chromeGroupsSection" style="display:none">
+      <div class="section-header">
+        <h2>My groups</h2>
+        <div class="section-line"></div>
+        <div class="section-count" id="chromeGroupsSectionCount"></div>
+      </div>
+      <div class="missions" id="chromeGroupsMissions"></div>
+    </div>
+
+    <!-- MIDDLE COLUMN: Domain groups -->
     <div class="active-section" id="openTabsSection" style="display:none">
       <div class="section-header">
-        <h2 id="openTabsSectionTitle">Right now</h2>
+        <h2>Domains</h2>
         <div class="section-line"></div>
         <div class="section-count" id="openTabsSectionCount"></div>
       </div>
